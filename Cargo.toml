@@ -35,5 +35,6 @@ rustix = { version = "1", features = ["fs"] }
 napi-build = "2"
 
 [profile.release]
-lto = "thin"
+lto = "fat"
+codegen-units = 1
 strip = "symbols"
