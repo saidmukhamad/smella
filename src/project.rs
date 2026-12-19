@@ -131,7 +131,7 @@ pub struct Project {
     pub root: PathBuf,
     pub roots: Vec<Root>,
     pub graph: Graph,
-    pub sources: Vec<Result<String, String>>,
+    pub sources: crate::io::Sources,
     pub excluded: Vec<String>,
     resolvers: Vec<[Resolver; 2]>,
     file_profile: Vec<usize>,
@@ -825,14 +825,7 @@ impl Project {
                 });
             }
         }
-        let t_pre_sources = std::time::Instant::now();
-        // On Linux, bulk-read all source files up front via batched io_uring rings.
-        // On other platforms, workers stream each file into a thread-local reusable buffer
-        // right before lexing to keep file bytes L1-cache-resident and overlap I/O with parsing.
-        #[cfg(target_os = "linux")]
-        let sources = crate::io::read_files(&root, &paths);
-        #[cfg(not(target_os = "linux"))]
-        let sources = Vec::new();
+        let sources = crate::io::Sources::new(paths.len());
         let t_sources = std::time::Instant::now();
         let mut project = Self {
             root,
@@ -1076,11 +1069,10 @@ impl Project {
                 b.duration_since(a).as_secs_f64() * 1000.0
             };
             eprintln!(
-                "[profile:open] total={:.2}ms | walk={:.2}ms meta+nx={:.2}ms read_files={:.2}ms discover={:.2}ms",
+                "[profile:open] total={:.2}ms | walk={:.2}ms meta+nx={:.2}ms discover={:.2}ms",
                 ms(t0, t_end),
                 ms(t0, t_walk),
-                ms(t_walk, t_pre_sources),
-                ms(t_pre_sources, t_sources),
+                ms(t_walk, t_sources),
                 ms(t_sources, t_end),
             );
         }
@@ -1349,10 +1341,9 @@ impl Project {
         Ok(())
     }
 
-    pub fn source_text(&self, file: Id) -> Option<Result<&str, &str>> {
+    pub fn discovery_source(&self, file: Id) -> Option<&str> {
         self.sources
-            .get(file)
-            .map(|r| r.as_deref().map_err(String::as_str))
+            .discover(file, &self.root.join(&self.graph.paths[file]))
     }
 
     pub fn is_multi_workspace(&self) -> bool {

@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -1368,34 +1366,11 @@ fn extract(
 ) -> bool {
     let file = out.file;
     let path = project.root.join(&project.graph.paths[file]);
-    let source: &str = match project.source_text(file) {
-        Some(Ok(text)) => text,
-        Some(Err(e)) => {
-            out.gap("read-error", None, e.to_owned(), None, None);
+    let source = match project.sources.read(file, &path, read_buf) {
+        Ok(text) => text,
+        Err(message) => {
+            out.gap("read-error", None, message, None, None);
             return false;
-        }
-        None => {
-            read_buf.clear();
-            let res = File::open(&path).and_then(|mut f| {
-                if let Ok(meta) = f.metadata() {
-                    let len = meta.len() as usize;
-                    if len > read_buf.capacity() {
-                        read_buf.reserve(len - read_buf.capacity());
-                    }
-                }
-                f.read_to_end(read_buf)
-            });
-            if let Err(e) = res {
-                out.gap("read-error", None, e.to_string(), None, None);
-                return false;
-            }
-            match std::str::from_utf8(read_buf) {
-                Ok(s) => s,
-                Err(e) => {
-                    out.gap("read-error", None, e.to_string(), None, None);
-                    return false;
-                }
-            }
         }
     };
 

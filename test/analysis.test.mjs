@@ -916,6 +916,25 @@ test('manifest plugin hosts, runtime scripts, bundler exposes, child processes a
   assert.equal(subject(r, 'src/story-helper.ts', 'storyHelper').kind, 'tooling-only-export');
 });
 
+test('parallel reads preserve long sources and isolate invalid UTF-8 during discovery and parsing', async t => {
+  const invalid = Buffer.from([0xff]);
+  const files = {
+    'vite.config.ts': 'export default { build: { rollupOptions: { input: "./app.ts" } } };',
+    'app.ts': 'import { run } from "./large"; run();',
+    'large.ts': '/*' + '🦦'.repeat(20_000) + '*/ export function run() {}',
+    'broken.d.ts': invalid,
+    'broken.ts': invalid,
+  };
+  for (let i = 0; i < 32; i++) files[`small${i}.ts`] = `export const unused = ${i};`;
+  const r = await inspect(t, await fixture(t, files));
+  assert.deepEqual(subject(r, 'large.ts', 'run').usage.value, ['runtime']);
+  assert.deepEqual(r.coverage.gaps.map(g => [g.code, g.file]), [
+    ['read-error', 'broken.d.ts'],
+    ['read-error', 'broken.ts'],
+  ]);
+  assert.equal(r.findings({ kind: 'unused-export' }).filter(f => f.exportName === 'unused').length, 32);
+});
+
 test('repeated path assignments retain both targets and the first missing specifier', async t => {
   const source = [
     'let left = "./first", right = "./second";',
