@@ -270,6 +270,20 @@ test('discovery preserves declared public types, parses node scripts, and diagno
   assert.equal(configured.coverage.status,'complete');
 });
 
+test('complete reports share immutable empty gap lists for findings and explanations', async t => {
+  const r = await inspect(t);
+  const [first, second] = r.findings();
+  for (const record of [first, second, r.explain(first.id)]) {
+    assert.equal(record.status, 'complete');
+    assert.deepEqual(record.gapIds, []);
+    assert.deepEqual(record.primaryGaps, []);
+    assert.equal(record.gapIds, first.gapIds);
+    assert.equal(record.primaryGaps, first.primaryGaps);
+    assert.ok(Object.isFrozen(record.gapIds));
+    assert.ok(Object.isFrozen(record.primaryGaps));
+  }
+});
+
 test('large partial reports share immutable gap lists across subjects', async t => {
   const unresolved = Array.from({length:80},(_,i)=>`import "./missing${i}";`).join('\n');
   const candidates = Array.from({length:80},(_,i)=>`export const x${i} = 1;`).join('\n');
