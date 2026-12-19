@@ -79,7 +79,7 @@ mod linux_uring {
         root: &Path,
         rel_paths: &[String],
     ) -> Option<Vec<Result<String, String>>> {
-        let mut ring = IoUring::builder()
+        let mut ring: IoUring = IoUring::builder()
             .setup_iopoll()
             .build(BATCH as u32 * 2)
             .ok()?;
