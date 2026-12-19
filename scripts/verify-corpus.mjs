@@ -92,29 +92,41 @@ async function transformers() {
     description:
       'The upstream progress callback test imports pipeline through the public barrel. Adding the barrel as a public surface must preserve the test witness and suppress the test-only finding. Removing the test root must leave the public contract intact.',
   });
-  const runner = dir + 'tests/pipelines.test.js',
-    loader = dir + 'tests/test_utils.js';
-  const registration = dir + 'tests/pipelines/test_pipelines_image_feature_extraction.js';
-  const dynamic = await snapshot(root, config([], [runner]), (r) => {
+  const runner = 'tests/pipelines.test.js',
+    loader = 'tests/test_utils.js';
+  const registration = 'tests/pipelines/test_pipelines_image_feature_extraction.js';
+  const workspace = await snapshot(root, config([], [dir + runner]), (r) => {
+    const gap = r.coverage.gaps.find(
+      (g) => g.code === 'computed-import' && g.file === dir + loader,
+    );
+    assert.ok(gap?.testOnly);
+    assert.deepEqual(gap.affectedFiles, [dir + loader]);
+    const suite = r.explain({ file: dir + registration, exportName: 'default' });
+    assert.equal(suite.status, 'conditional');
+    assert.ok(!suite.gapIds.includes(gap.id));
+    return { gap: gap.code, file: gap.file, affectedFiles: gap.affectedFiles, suite: observe(suite) };
+  });
+  const dynamic = await snapshot(join(root, dir), config([], [runner]), (r) => {
     const gap = r.coverage.gaps.find(
       (g) => g.code === 'computed-import' && g.file === loader && g.affectedFiles === null,
     );
-    assert.ok(gap, 'the upstream directory-driven suite needs a project-wide loader gap');
-    const suite = observe(r.explain({ file: registration, exportName: 'default' }));
-    assert.equal(suite.status, 'conditional');
-    return { gap: gap.code, file: gap.file, suite };
+    assert.ok(gap, 'the standalone package needs a project-wide loader gap');
+    const explanation = r.explain({ file: registration, exportName: 'default' });
+    assert.ok(explanation.gapIds.includes(gap.id));
+    assert.equal(explanation.status, 'conditional');
+    return { gap: gap.code, file: gap.file, suite: observe(explanation) };
   });
   records.push({
     repo: 'transformers',
-    title: 'A directory-driven test loader keeps an uncertain suite conditional',
+    title: 'A computed test import has different scopes in a workspace and a standalone package',
     evidence: await Promise.all([
-      anchor(root, runner, 'collect_and_execute_pipeline_tests('),
-      anchor(root, loader, 'const pipeline_types = fs.readdirSync'),
-      anchor(root, registration, 'export default () =>'),
+      anchor(root, dir + runner, 'collect_and_execute_pipeline_tests('),
+      anchor(root, dir + loader, 'const pipeline_types = fs.readdirSync'),
+      anchor(root, dir + registration, 'export default () =>'),
     ]),
-    observations: { dynamic },
+    observations: { workspace, dynamic },
     description:
-      'The upstream runner enumerates filenames, imports a computed path and calls each module’s default registration. A missing static path to that suite must carry the loader uncertainty.',
+      'In the monorepo the test-only gap stays on the loader. Analyzing the package alone makes the same gap global and qualifies the dynamically imported suite.',
   });
 }
 async function nx() {
