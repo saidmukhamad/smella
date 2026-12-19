@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 
@@ -40,7 +40,8 @@ try {
   }
   const tarballs = await Promise.all(['.', 'npm/linux-x64-gnu'].map(async dir => {
     const filename = run('bun', ['pm', 'pack', '--ignore-scripts', '--destination', output, '--quiet'], join(repo, dir));
-    const tgzPath = join(output, filename);
+    // Bun versions print either a basename or the absolute destination path.
+    const tgzPath = resolve(output, filename);
     const [{ size }, bytes] = await Promise.all([stat(tgzPath), readFile(tgzPath)]);
     const { files, unpackedSize } = readTar(bytes);
     return { size, unpackedSize, files };

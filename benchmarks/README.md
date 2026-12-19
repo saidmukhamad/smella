@@ -11,11 +11,16 @@
 | Workload | What the timer includes | Correctness check |
 | --- | --- | --- |
 | Export chain | Analysis plus JS findings for 513 TypeScript files. Fresh-process timing also includes process launch, output and exit. | Exactly the same 512 file/export pairs as the fixture oracle and, when enabled, Knip. |
+| Repeated aliases | Fresh analysis after 5, 10 and 12 rounds of assigning two path variables back and forth. | Both possible modules retain their `run` export, with no gaps or findings. |
 | Deep workspace | A fresh snapshot, findings, and a full private-binding explanation, in one resident process. The fixture has 32 packages, four nested workspace declarations above the package collection, 64 test roots and a missing caller entry. | All 64 value consumers and the ordered 32-package reference path must be present. |
 | Nx and React | Analysis, findings and two full explanations for a TSX storefront with four Nx projects. | Assert the two runtime entries, test-only named panel, unused archive, production catalog and conditional private helper. Optional Knip default and production runs use explicit equivalent roots. |
 | Native package | Compressed and unpacked file bytes of the actual JS and Linux x64 glibc tarballs. | The target-specific package must contain the native addon. |
 
 Each latency series uses 20 samples and nearest-rank percentiles. The resident synthetic workloads use one warmup. Peak RSS on the export chain comes from the child process resource counters. Wall times use a warm filesystem. Hardware, kernel, toolchain, fixture version and Git revision are recorded in each run.
+
+Run `bun run bench:aliases` separately to measure path propagation. The fixture models the repeated assignments in the generated Yarn parser in the pinned Nx checkout. It has no machine-specific threshold. The Rust unit test checks that each source location appears only once per variable.
+
+Source reads now count toward extraction in `SMELLA_PROFILE=1` output. On Linux, `SMELLA_IO_IOPOLL=1` requests polled direct reads for projects with at least 32 sources. Unsupported and short reads fall back to buffered reads for the affected file.
 
 ## First optimization cycle
 
@@ -46,7 +51,7 @@ SMELLA_CORPUS_DIR=/tmp/smella-corpus bun run verify:corpus
 
 | Repository | Assertions |
 | --- | --- |
-| Transformers.js | A real test reaches `pipeline` through the public barrel. Toggling the test and public entries changes the corresponding facts independently. A directory-driven suite carries a computed-import gap. |
+| Transformers.js | A real test reaches `pipeline` through the public barrel. Toggling the test and public entries changes the corresponding facts independently. A computed test import affects the loader in the monorepo and the whole project when analyzing the package on its own. |
 | Nx | A devkit test reaches the private `toClassName` helper. Adding the public API produces a contract witness through both barrels. |
 | React | The streaming-render fixture reaches the lazy `Comments` component in ordinary `.js` files. Removing its render site in a temporary copy drops both value and evaluation usage while `Sidebar` stays reachable. |
 

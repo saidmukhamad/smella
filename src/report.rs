@@ -228,7 +228,7 @@ impl Report {
             let mut state = (Allocator::default(), Vec::with_capacity(16 * 1024));
             (0..file_count).map(|file| read(&mut state, file)).collect()
         };
-        project.sources = Vec::new();
+        project.sources = Default::default();
         let t_extract = std::time::Instant::now();
         let usable = summaries
             .iter()

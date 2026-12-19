@@ -1,6 +1,4 @@
 use std::collections::BTreeMap;
-use std::fs::File;
-use std::io::Read;
 use std::path::Path;
 
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -465,27 +463,78 @@ fn extract_static_path_expr(
     }
 }
 
+// Each static path expression has one source span in this file. Keep its first
+// occurrence per symbol in assignment order, including when aliases form cycles.
+#[derive(Default)]
+struct LocalPaths {
+    by_symbol: HashMap<SymbolId, Vec<(String, Span)>>,
+    seen: HashSet<(SymbolId, Span)>,
+}
+
+impl LocalPaths {
+    fn assign(
+        &mut self,
+        target: SymbolId,
+        expr: &Expression<'_>,
+        scoping: &Scoping,
+        require_symbols: &HashSet<SymbolId>,
+        file_ext: &str,
+        file_ext_symbols: &HashSet<SymbolId>,
+    ) {
+        if let Some(source) = path_symbol(expr, scoping) {
+            self.alias(target, source);
+        } else if let Some((path, span)) =
+            extract_static_path_expr(expr, scoping, require_symbols, file_ext, file_ext_symbols)
+        {
+            self.insert(target, path, span);
+        }
+    }
+
+    fn insert(&mut self, target: SymbolId, path: String, span: Span) {
+        if self.seen.insert((target, span)) {
+            self.by_symbol.entry(target).or_default().push((path, span));
+        }
+    }
+
+    fn alias(&mut self, target: SymbolId, source: SymbolId) {
+        if source == target || !self.by_symbol.contains_key(&source) {
+            return;
+        }
+        self.by_symbol.entry(target).or_default();
+        if let [Some(from), Some(to)] = self.by_symbol.get_disjoint_mut([&source, &target]) {
+            to.extend(
+                from.iter()
+                    .filter(|(_, span)| self.seen.insert((target, *span)))
+                    .cloned(),
+            );
+        }
+    }
+}
+
+fn path_symbol(expr: &Expression<'_>, scoping: &Scoping) -> Option<SymbolId> {
+    let Expression::Identifier(id) = expr.get_inner_expression() else {
+        return None;
+    };
+    scoping.get_reference(id.reference_id.get()?).symbol_id()
+}
+
 fn resolve_arg_paths(
     arg: &Expression<'_>,
     scoping: &Scoping,
     require_symbols: &HashSet<SymbolId>,
     file_ext: &str,
     file_ext_symbols: &HashSet<SymbolId>,
-    local_paths: &HashMap<SymbolId, Vec<(String, Span)>>,
+    local_paths: &LocalPaths,
 ) -> Vec<(String, Span)> {
     if let Some(direct) =
         extract_static_path_expr(arg, scoping, require_symbols, file_ext, file_ext_symbols)
     {
         return vec![direct];
     }
-    if let Expression::Identifier(id) = arg.get_inner_expression()
-        && let Some(rid) = id.reference_id.get()
-        && let Some(sym) = scoping.get_reference(rid).symbol_id()
-        && let Some(list) = local_paths.get(&sym)
-    {
-        return list.clone();
-    }
-    vec![]
+    path_symbol(arg, scoping)
+        .and_then(|sym| local_paths.by_symbol.get(&sym))
+        .cloned()
+        .unwrap_or_default()
 }
 
 fn match_template_prefix_glob(
@@ -690,7 +739,7 @@ fn extract_spawn_exec_paths(
     require_symbols: &HashSet<SymbolId>,
     file_ext: &str,
     file_ext_symbols: &HashSet<SymbolId>,
-    local_paths: &HashMap<SymbolId, Vec<(String, Span)>>,
+    local_paths: &LocalPaths,
 ) -> Vec<(String, Span)> {
     let Some(cmd) = call.arguments.first().and_then(|a| a.as_expression()) else {
         return vec![];
@@ -1317,34 +1366,11 @@ fn extract(
 ) -> bool {
     let file = out.file;
     let path = project.root.join(&project.graph.paths[file]);
-    let source: &str = match project.source_text(file) {
-        Some(Ok(text)) => text,
-        Some(Err(e)) => {
-            out.gap("read-error", None, e.to_owned(), None, None);
+    let source = match project.sources.read(file, &path, read_buf) {
+        Ok(text) => text,
+        Err(message) => {
+            out.gap("read-error", None, message, None, None);
             return false;
-        }
-        None => {
-            read_buf.clear();
-            let res = File::open(&path).and_then(|mut f| {
-                if let Ok(meta) = f.metadata() {
-                    let len = meta.len() as usize;
-                    if len > read_buf.capacity() {
-                        read_buf.reserve(len - read_buf.capacity());
-                    }
-                }
-                f.read_to_end(read_buf)
-            });
-            if let Err(e) = res {
-                out.gap("read-error", None, e.to_string(), None, None);
-                return false;
-            }
-            match std::str::from_utf8(read_buf) {
-                Ok(s) => s,
-                Err(e) => {
-                    out.gap("read-error", None, e.to_string(), None, None);
-                    return false;
-                }
-            }
         }
     };
 
@@ -1464,7 +1490,7 @@ fn extract(
     let mut symbol_namespaces: HashMap<SymbolId, (Id, bool, bool)> = HashMap::default();
     let mut require_symbols: HashSet<SymbolId> = HashSet::default();
     let mut file_ext_symbols: HashSet<SymbolId> = HashSet::default();
-    let mut local_paths: HashMap<SymbolId, Vec<(String, Span)>> = HashMap::default();
+    let mut local_paths = LocalPaths::default();
     let mut handled_cjs_idents: HashSet<u32> = HashSet::default();
     let mut owner_overrides: HashMap<u32, Owner> = HashMap::default();
     let mut react = crate::react::ReactCalls::default();
@@ -1758,17 +1784,14 @@ fn extract(
                         }
                     }
                     react.register_loader(sym, init, scoping);
-                    let paths = resolve_arg_paths(
+                    local_paths.assign(
+                        sym,
                         init,
                         scoping,
                         &require_symbols,
                         &file_ext,
                         &file_ext_symbols,
-                        &local_paths,
                     );
-                    if !paths.is_empty() {
-                        local_paths.entry(sym).or_default().extend(paths);
-                    }
                 }
             }
             AstKind::UnaryExpression(un) if un.operator == oxc_ast::ast::UnaryOperator::Typeof => {
@@ -1812,95 +1835,73 @@ fn extract(
                 }
             }
             AstKind::AssignmentExpression(assign) => {
-                let cjs_exports_obj = |e: &Expression<'_>| -> Option<Span> {
-                    is_unbound_ident(scoping, e, "exports").or_else(|| {
-                        if let Expression::StaticMemberExpression(inner) = e.get_inner_expression()
-                            && inner.property.name == "exports"
-                        {
-                            is_unbound_ident(scoping, &inner.object, "module")
-                        } else {
-                            None
-                        }
-                    })
-                };
-                match &assign.left {
-                    AssignmentTarget::StaticMemberExpression(lhs)
-                        if lhs.property.name == "exports"
-                            && let Some(sp) = is_unbound_ident(scoping, &lhs.object, "module") =>
-                    {
-                        handled_cjs_idents.insert(sp.start);
-                        if let Expression::ObjectExpression(obj) =
-                            assign.right.get_inner_expression()
-                        {
-                            register_cjs_object_exports(
-                                out,
-                                obj,
-                                loc,
-                                scoping,
-                                &bindings,
-                                &mut owner_overrides,
-                                true,
-                            );
-                        } else {
-                            register_cjs_export(
-                                out,
-                                "default",
-                                &assign.right,
-                                loc,
-                                scoping,
-                                &bindings,
-                                &mut owner_overrides,
-                            );
-                            out.module.cjs_opaque_default = true;
-                        }
-                    }
-                    AssignmentTarget::StaticMemberExpression(lhs)
-                        if let Some(sp) = cjs_exports_obj(&lhs.object) =>
-                    {
-                        handled_cjs_idents.insert(sp.start);
+                if let AssignmentTarget::StaticMemberExpression(lhs) = &assign.left
+                    && lhs.property.name == "exports"
+                    && let Some(sp) = is_unbound_ident(scoping, &lhs.object, "module")
+                {
+                    handled_cjs_idents.insert(sp.start);
+                    if let Expression::ObjectExpression(obj) = assign.right.get_inner_expression() {
+                        register_cjs_object_exports(
+                            out,
+                            obj,
+                            loc,
+                            scoping,
+                            &bindings,
+                            &mut owner_overrides,
+                            true,
+                        );
+                    } else {
                         register_cjs_export(
                             out,
-                            lhs.property.name.as_str(),
+                            "default",
                             &assign.right,
-                            lhs.property.span.into(),
+                            loc,
                             scoping,
                             &bindings,
                             &mut owner_overrides,
                         );
+                        out.module.cjs_opaque_default = true;
                     }
-                    AssignmentTarget::ComputedMemberExpression(lhs)
-                        if let Some((prop_name, prop_span)) =
-                            static_string_expr(&lhs.expression)
-                            && let Some(sp) = cjs_exports_obj(&lhs.object) =>
-                    {
-                        handled_cjs_idents.insert(sp.start);
-                        register_cjs_export(
-                            out,
-                            prop_name,
-                            &assign.right,
-                            prop_span.into(),
-                            scoping,
-                            &bindings,
-                            &mut owner_overrides,
-                        );
+                    continue;
+                }
+                let (object, name, span) = match &assign.left {
+                    AssignmentTarget::StaticMemberExpression(lhs) => {
+                        (&lhs.object, lhs.property.name.as_str(), lhs.property.span)
                     }
-                    AssignmentTarget::AssignmentTargetIdentifier(lhs_id)
+                    AssignmentTarget::ComputedMemberExpression(lhs) => {
+                        let Some((name, span)) = static_string_expr(&lhs.expression) else {
+                            continue;
+                        };
+                        (&lhs.object, name, span)
+                    }
+                    AssignmentTarget::AssignmentTargetIdentifier(lhs_id) => {
                         if let Some(rid) = lhs_id.reference_id.get()
-                            && let Some(sym) = scoping.get_reference(rid).symbol_id() =>
-                    {
-                        let paths = resolve_arg_paths(
-                            &assign.right,
-                            scoping,
-                            &require_symbols,
-                            &file_ext,
-                            &file_ext_symbols,
-                            &local_paths,
-                        );
-                        if !paths.is_empty() {
-                            local_paths.entry(sym).or_default().extend(paths);
+                            && let Some(sym) = scoping.get_reference(rid).symbol_id()
+                        {
+                            local_paths.assign(
+                                sym,
+                                &assign.right,
+                                scoping,
+                                &require_symbols,
+                                &file_ext,
+                                &file_ext_symbols,
+                            );
                         }
+                        continue;
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if let Some(sp) = cjs_exports_target(scoping, object) {
+                    handled_cjs_idents.insert(sp.start);
+                    register_cjs_export(
+                        out,
+                        name,
+                        &assign.right,
+                        span.into(),
+                        scoping,
+                        &bindings,
+                        &mut owner_overrides,
+                    );
                 }
             }
             AstKind::IdentifierReference(ident) => {
@@ -2073,10 +2074,12 @@ fn extract(
                             }
                         }
                     }
-                    Expression::Identifier(_)
-                        if let Some(req_span) =
-                            is_require_ident(scoping, &require_symbols, &call.callee) =>
-                    {
+                    Expression::Identifier(_) => {
+                        let Some(req_span) =
+                            is_require_ident(scoping, &require_symbols, &call.callee)
+                        else {
+                            continue;
+                        };
                         handled_cjs_idents.insert(req_span.start);
                         let req_arg = call.arguments.first().and_then(|a| a.as_expression());
                         let mut specs = req_arg
@@ -2238,44 +2241,30 @@ fn extract(
                         "assign" if matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "Object") => {
                             if let Some(first_arg) =
                                 call.arguments.first().and_then(|a| a.as_expression())
+                                && let Some(sp) = cjs_exports_target(scoping, first_arg)
                             {
-                                let sp =
-                                    is_unbound_ident(scoping, first_arg, "exports").or_else(|| {
-                                        if let Expression::StaticMemberExpression(inner) =
-                                            first_arg.get_inner_expression()
-                                            && inner.property.name == "exports"
-                                        {
-                                            is_unbound_ident(scoping, &inner.object, "module")
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                if let Some(sp) = sp {
-                                    handled_cjs_idents.insert(sp.start);
-                                    for arg in call.arguments.iter().skip(1) {
-                                        if let Some(Expression::ObjectExpression(obj)) = arg
-                                            .as_expression()
-                                            .map(Expression::get_inner_expression)
-                                        {
-                                            register_cjs_object_exports(
-                                                out,
-                                                obj,
-                                                loc,
-                                                scoping,
-                                                &bindings,
-                                                &mut owner_overrides,
-                                                false,
-                                            );
-                                        }
+                                handled_cjs_idents.insert(sp.start);
+                                for arg in call.arguments.iter().skip(1) {
+                                    if let Some(Expression::ObjectExpression(obj)) =
+                                        arg.as_expression().map(Expression::get_inner_expression)
+                                    {
+                                        register_cjs_object_exports(
+                                            out,
+                                            obj,
+                                            loc,
+                                            scoping,
+                                            &bindings,
+                                            &mut owner_overrides,
+                                            false,
+                                        );
                                     }
                                 }
                             }
                         }
                         "resolve"
-                            if let Some(sp) =
-                                is_require_ident(scoping, &require_symbols, &m.object) =>
+                            if is_require_ident(scoping, &require_symbols, &m.object).is_some() =>
                         {
-                            handled_cjs_idents.insert(sp.start);
+                            handled_cjs_idents.insert(m.object.get_inner_expression().span().start);
                             if let Some((spec, spec_span)) = call
                                 .arguments
                                 .first()
@@ -2724,4 +2713,33 @@ fn extract(
         }
     }
     ok
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_aliases_keep_each_origin_once_in_first_seen_order() {
+        let a = SymbolId::new(0);
+        let b = SymbolId::new(1);
+        let first = Span::new(3, 10);
+        let second = Span::new(16, 23);
+        let mut paths = LocalPaths::default();
+        paths.insert(a, "./a".into(), first);
+        paths.insert(b, "./b".into(), second);
+        for _ in 0..5 {
+            paths.alias(a, a);
+            paths.alias(a, b);
+            paths.alias(b, a);
+        }
+        assert_eq!(
+            paths.by_symbol[&a],
+            [("./a".into(), first), ("./b".into(), second)]
+        );
+        assert_eq!(
+            paths.by_symbol[&b],
+            [("./b".into(), second), ("./a".into(), first)]
+        );
+    }
 }

@@ -270,6 +270,20 @@ test('discovery preserves declared public types, parses node scripts, and diagno
   assert.equal(configured.coverage.status,'complete');
 });
 
+test('complete reports share immutable empty gap lists for findings and explanations', async t => {
+  const r = await inspect(t);
+  const [first, second] = r.findings();
+  for (const record of [first, second, r.explain(first.id)]) {
+    assert.equal(record.status, 'complete');
+    assert.deepEqual(record.gapIds, []);
+    assert.deepEqual(record.primaryGaps, []);
+    assert.equal(record.gapIds, first.gapIds);
+    assert.equal(record.primaryGaps, first.primaryGaps);
+    assert.ok(Object.isFrozen(record.gapIds));
+    assert.ok(Object.isFrozen(record.primaryGaps));
+  }
+});
+
 test('large partial reports share immutable gap lists across subjects', async t => {
   const unresolved = Array.from({length:80},(_,i)=>`import "./missing${i}";`).join('\n');
   const candidates = Array.from({length:80},(_,i)=>`export const x${i} = 1;`).join('\n');
@@ -914,6 +928,50 @@ test('manifest plugin hosts, runtime scripts, bundler exposes, child processes a
   assert.equal(subject(r, 'src/Widget.stories.tsx', 'Primary').kind, null);
   assert.equal(subject(r, 'src/Widget.stories.tsx', 'default').kind, null);
   assert.equal(subject(r, 'src/story-helper.ts', 'storyHelper').kind, 'tooling-only-export');
+});
+
+test('parallel reads preserve long sources and isolate invalid UTF-8 during discovery and parsing', async t => {
+  const invalid = Buffer.from([0xff]);
+  const files = {
+    'vite.config.ts': 'export default { build: { rollupOptions: { input: "./app.ts" } } };',
+    'app.ts': 'import { run } from "./large"; run();',
+    'large.ts': '/*' + '🦦'.repeat(20_000) + '*/ export function run() {}',
+    'broken.d.ts': invalid,
+    'broken.ts': invalid,
+  };
+  for (let i = 0; i < 32; i++) files[`small${i}.ts`] = `export const unused = ${i};`;
+  const r = await inspect(t, await fixture(t, files));
+  assert.deepEqual(subject(r, 'large.ts', 'run').usage.value, ['runtime']);
+  assert.deepEqual(r.coverage.gaps.map(g => [g.code, g.file]), [
+    ['read-error', 'broken.d.ts'],
+    ['read-error', 'broken.ts'],
+  ]);
+  assert.equal(r.findings({ kind: 'unused-export' }).filter(f => f.exportName === 'unused').length, 32);
+});
+
+test('repeated path assignments retain both targets and the first missing specifier', async t => {
+  const source = [
+    'let left = "./first", right = "./second";',
+    'let next = left;',
+    'next = right; right = next; next = right; next = next;',
+    'require(next).run();',
+    'let missing = "./missing", alias = missing;',
+    'alias = "./other"; missing = alias; alias = missing;',
+    'require(alias);',
+  ].join('\n');
+  const root = await fixture(t, {
+    'app.ts': source,
+    'first.ts': 'export function run() {}',
+    'second.ts': 'export function run() {}',
+  });
+  const r = await inspect(t, root, app);
+  for (const file of ['first.ts', 'second.ts']) {
+    assert.deepEqual(subject(r, file, 'run').usage.value, ['runtime']);
+  }
+  assert.equal(r.coverage.gaps.length, 1);
+  const [gap] = r.coverage.gaps;
+  assert.equal(gap.code, 'unresolved-import');
+  assert.equal(source.slice(gap.location.start, gap.location.end), '"./missing"');
 });
 
 test('static import.meta.glob, inline primaryGaps and NDJSON CLI stream compact findings', async t => {

@@ -302,6 +302,17 @@ function indexGaps(
   files: readonly string[],
   scopes: readonly (RawGapScope | undefined)[],
 ) {
+  if (gaps.length === 0) {
+    const ids: readonly string[] = Object.freeze([]);
+    const primary: readonly InlineGap[] = Object.freeze([]);
+    return <T extends RawSubjectRecord>(record: T): T => {
+      record.gapIds = ids;
+      record.status = 'complete';
+      record.primaryGaps = primary;
+      return record;
+    };
+  }
+
   const fileIndex = new Map<string, number>();
   for (let i = 0; i < files.length; i++) fileIndex.set(files[i], i);
 
