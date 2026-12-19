@@ -916,6 +916,31 @@ test('manifest plugin hosts, runtime scripts, bundler exposes, child processes a
   assert.equal(subject(r, 'src/story-helper.ts', 'storyHelper').kind, 'tooling-only-export');
 });
 
+test('repeated path assignments retain both targets and the first missing specifier', async t => {
+  const source = [
+    'let left = "./first", right = "./second";',
+    'let next = left;',
+    'next = right; right = next; next = right; next = next;',
+    'require(next).run();',
+    'let missing = "./missing", alias = missing;',
+    'alias = "./other"; missing = alias; alias = missing;',
+    'require(alias);',
+  ].join('\n');
+  const root = await fixture(t, {
+    'app.ts': source,
+    'first.ts': 'export function run() {}',
+    'second.ts': 'export function run() {}',
+  });
+  const r = await inspect(t, root, app);
+  for (const file of ['first.ts', 'second.ts']) {
+    assert.deepEqual(subject(r, file, 'run').usage.value, ['runtime']);
+  }
+  assert.equal(r.coverage.gaps.length, 1);
+  const [gap] = r.coverage.gaps;
+  assert.equal(gap.code, 'unresolved-import');
+  assert.equal(source.slice(gap.location.start, gap.location.end), '"./missing"');
+});
+
 test('static import.meta.glob, inline primaryGaps and NDJSON CLI stream compact findings', async t => {
   const root = await fixture(t, {
     'app.ts': [
