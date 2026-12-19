@@ -1835,92 +1835,73 @@ fn extract(
                 }
             }
             AstKind::AssignmentExpression(assign) => {
-                let cjs_exports_obj = |e: &Expression<'_>| -> Option<Span> {
-                    is_unbound_ident(scoping, e, "exports").or_else(|| {
-                        if let Expression::StaticMemberExpression(inner) = e.get_inner_expression()
-                            && inner.property.name == "exports"
-                        {
-                            is_unbound_ident(scoping, &inner.object, "module")
-                        } else {
-                            None
-                        }
-                    })
-                };
-                match &assign.left {
-                    AssignmentTarget::StaticMemberExpression(lhs)
-                        if lhs.property.name == "exports"
-                            && let Some(sp) = is_unbound_ident(scoping, &lhs.object, "module") =>
-                    {
-                        handled_cjs_idents.insert(sp.start);
-                        if let Expression::ObjectExpression(obj) =
-                            assign.right.get_inner_expression()
-                        {
-                            register_cjs_object_exports(
-                                out,
-                                obj,
-                                loc,
-                                scoping,
-                                &bindings,
-                                &mut owner_overrides,
-                                true,
-                            );
-                        } else {
-                            register_cjs_export(
-                                out,
-                                "default",
-                                &assign.right,
-                                loc,
-                                scoping,
-                                &bindings,
-                                &mut owner_overrides,
-                            );
-                            out.module.cjs_opaque_default = true;
-                        }
-                    }
-                    AssignmentTarget::StaticMemberExpression(lhs)
-                        if let Some(sp) = cjs_exports_obj(&lhs.object) =>
-                    {
-                        handled_cjs_idents.insert(sp.start);
+                if let AssignmentTarget::StaticMemberExpression(lhs) = &assign.left
+                    && lhs.property.name == "exports"
+                    && let Some(sp) = is_unbound_ident(scoping, &lhs.object, "module")
+                {
+                    handled_cjs_idents.insert(sp.start);
+                    if let Expression::ObjectExpression(obj) = assign.right.get_inner_expression() {
+                        register_cjs_object_exports(
+                            out,
+                            obj,
+                            loc,
+                            scoping,
+                            &bindings,
+                            &mut owner_overrides,
+                            true,
+                        );
+                    } else {
                         register_cjs_export(
                             out,
-                            lhs.property.name.as_str(),
+                            "default",
                             &assign.right,
-                            lhs.property.span.into(),
+                            loc,
                             scoping,
                             &bindings,
                             &mut owner_overrides,
                         );
+                        out.module.cjs_opaque_default = true;
                     }
-                    AssignmentTarget::ComputedMemberExpression(lhs)
-                        if let Some((prop_name, prop_span)) =
-                            static_string_expr(&lhs.expression)
-                            && let Some(sp) = cjs_exports_obj(&lhs.object) =>
-                    {
-                        handled_cjs_idents.insert(sp.start);
-                        register_cjs_export(
-                            out,
-                            prop_name,
-                            &assign.right,
-                            prop_span.into(),
-                            scoping,
-                            &bindings,
-                            &mut owner_overrides,
-                        );
+                    continue;
+                }
+                let (object, name, span) = match &assign.left {
+                    AssignmentTarget::StaticMemberExpression(lhs) => {
+                        (&lhs.object, lhs.property.name.as_str(), lhs.property.span)
                     }
-                    AssignmentTarget::AssignmentTargetIdentifier(lhs_id)
+                    AssignmentTarget::ComputedMemberExpression(lhs) => {
+                        let Some((name, span)) = static_string_expr(&lhs.expression) else {
+                            continue;
+                        };
+                        (&lhs.object, name, span)
+                    }
+                    AssignmentTarget::AssignmentTargetIdentifier(lhs_id) => {
                         if let Some(rid) = lhs_id.reference_id.get()
-                            && let Some(sym) = scoping.get_reference(rid).symbol_id() =>
-                    {
-                        local_paths.assign(
-                            sym,
-                            &assign.right,
-                            scoping,
-                            &require_symbols,
-                            &file_ext,
-                            &file_ext_symbols,
-                        );
+                            && let Some(sym) = scoping.get_reference(rid).symbol_id()
+                        {
+                            local_paths.assign(
+                                sym,
+                                &assign.right,
+                                scoping,
+                                &require_symbols,
+                                &file_ext,
+                                &file_ext_symbols,
+                            );
+                        }
+                        continue;
                     }
-                    _ => {}
+                    _ => continue,
+                };
+                if let Some(sp) = cjs_exports_target(scoping, object) {
+                    handled_cjs_idents.insert(sp.start);
+                    register_cjs_export(
+                        out,
+                        name,
+                        &assign.right,
+                        span.into(),
+                        scoping,
+                        &bindings,
+                        &mut owner_overrides,
+                    );
                 }
             }
             AstKind::IdentifierReference(ident) => {
@@ -2093,10 +2074,12 @@ fn extract(
                             }
                         }
                     }
-                    Expression::Identifier(_)
-                        if let Some(req_span) =
-                            is_require_ident(scoping, &require_symbols, &call.callee) =>
-                    {
+                    Expression::Identifier(_) => {
+                        let Some(req_span) =
+                            is_require_ident(scoping, &require_symbols, &call.callee)
+                        else {
+                            continue;
+                        };
                         handled_cjs_idents.insert(req_span.start);
                         let req_arg = call.arguments.first().and_then(|a| a.as_expression());
                         let mut specs = req_arg
@@ -2258,44 +2241,30 @@ fn extract(
                         "assign" if matches!(m.object.get_inner_expression(), Expression::Identifier(id) if id.name == "Object") => {
                             if let Some(first_arg) =
                                 call.arguments.first().and_then(|a| a.as_expression())
+                                && let Some(sp) = cjs_exports_target(scoping, first_arg)
                             {
-                                let sp =
-                                    is_unbound_ident(scoping, first_arg, "exports").or_else(|| {
-                                        if let Expression::StaticMemberExpression(inner) =
-                                            first_arg.get_inner_expression()
-                                            && inner.property.name == "exports"
-                                        {
-                                            is_unbound_ident(scoping, &inner.object, "module")
-                                        } else {
-                                            None
-                                        }
-                                    });
-                                if let Some(sp) = sp {
-                                    handled_cjs_idents.insert(sp.start);
-                                    for arg in call.arguments.iter().skip(1) {
-                                        if let Some(Expression::ObjectExpression(obj)) = arg
-                                            .as_expression()
-                                            .map(Expression::get_inner_expression)
-                                        {
-                                            register_cjs_object_exports(
-                                                out,
-                                                obj,
-                                                loc,
-                                                scoping,
-                                                &bindings,
-                                                &mut owner_overrides,
-                                                false,
-                                            );
-                                        }
+                                handled_cjs_idents.insert(sp.start);
+                                for arg in call.arguments.iter().skip(1) {
+                                    if let Some(Expression::ObjectExpression(obj)) =
+                                        arg.as_expression().map(Expression::get_inner_expression)
+                                    {
+                                        register_cjs_object_exports(
+                                            out,
+                                            obj,
+                                            loc,
+                                            scoping,
+                                            &bindings,
+                                            &mut owner_overrides,
+                                            false,
+                                        );
                                     }
                                 }
                             }
                         }
                         "resolve"
-                            if let Some(sp) =
-                                is_require_ident(scoping, &require_symbols, &m.object) =>
+                            if is_require_ident(scoping, &require_symbols, &m.object).is_some() =>
                         {
-                            handled_cjs_idents.insert(sp.start);
+                            handled_cjs_idents.insert(m.object.get_inner_expression().span().start);
                             if let Some((spec, spec_span)) = call
                                 .arguments
                                 .first()
